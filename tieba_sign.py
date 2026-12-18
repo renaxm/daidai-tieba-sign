@@ -110,6 +110,14 @@ def encode_data(data):
     return data
 
 
+def make_session(bduss):
+    """创建带 BDUSS Cookie 的 requests Session。"""
+    s = requests.Session()
+    s.headers.update(HEADERS)
+    s.cookies.set("BDUSS", bduss)
+    return s
+
+
 # ---------------------------------------------------------------------------
 # 面板 Open API（使用面板任务运行时自动注入的 DAIDAI_API_BASE + DAIDAI_TOKEN）
 # ---------------------------------------------------------------------------
@@ -157,14 +165,11 @@ def upsert_env(name, value, remarks=None):
 
 
 # ---------------------------------------------------------------------------
-# 通知（多渠道 webhook 推送：钉钉 / 企业微信 / PushPlus / Bark / WxPusher / Server酱）
+# 通知（多渠道 webhook 推送）
+# 每个渠道函数只负责构造 (url, payload, 成功判断函数)，统一由 push() 发请求。
 # ---------------------------------------------------------------------------
 def _dingtalk_sign(secret):
-    """钉钉加签：timestamp + secret 做 HMAC-SHA256，base64 后 urlencode。
-
-    注意：secret 必须与钉钉机器人「安全设置 -> 加签」页面的密钥完全一致，
-    不能多出空格、换行等不可见字符。
-    """
+    """钉钉加签：timestamp + secret 做 HMAC-SHA256，base64 后 urlencode。"""
     timestamp = str(round(time.time() * 1000))
     string_to_sign = "{}\n{}".format(timestamp, secret)
     hmac_code = hmac.new(
@@ -185,112 +190,83 @@ def _http_post_json(url, payload, timeout=15):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _notify_dingtalk(title, content):
+def _build_dingtalk(title, content):
     """钉钉群机器人（支持加签）。"""
     webhook = os.environ.get("Ocn__Tieba_Dingtalk__Webhook", "").strip()
     if not webhook:
-        return
-    # 彻底清除密钥里可能混入的空格、换行、制表符等不可见字符
+        return None
     secret = "".join(os.environ.get("Ocn__Tieba_Dingtalk__Secret", "").split())
     url = webhook
     if secret:
         timestamp, sign = _dingtalk_sign(secret)
         url = webhook + ("&" if "?" in webhook else "?") + \
               "timestamp=%s&sign=%s" % (timestamp, sign)
-    # 钉钉 markdown 单个 \n 不换行，需把所有连续换行统一成 \n\n 实现逐行换行
+    # 钉钉 markdown 单个 \n 不换行，需统一成 \n\n
     text = re.sub(r"\n+", "\n\n", content)
     payload = {
         "msgtype": "markdown",
         "markdown": {"title": title, "text": "### %s\n\n%s" % (title, text)},
     }
-    result = _http_post_json(url, payload)
-    if result.get("errcode") == 0:
-        log("[通知] 📢 钉钉推送成功")
-    else:
-        log("[通知] 📢 钉钉推送失败: %s" % result)
+    return url, payload, lambda r: r.get("errcode") == 0
 
 
-def _notify_wecom(title, content):
-    """企业微信群机器人。支持填完整 webhook URL，或只填 key。"""
+def _build_wecom(title, content):
+    """企业微信群机器人。"""
     raw = os.environ.get("Ocn__Tieba_Wecom__Webhook", "").strip()
     if not raw:
-        return
-    if raw.startswith("http"):
-        url = raw
-    else:
-        url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + raw
+        return None
+    url = raw if raw.startswith("http") else \
+        "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + raw
     payload = {
         "msgtype": "text",
         "text": {"content": "**%s**\n%s" % (title, content)},
     }
-    result = _http_post_json(url, payload)
-    if result.get("errcode") == 0:
-        log("[通知] 📢 企业微信推送成功")
-    else:
-        log("[通知] 📢 企业微信推送失败: %s" % result)
+    return url, payload, lambda r: r.get("errcode") == 0
 
 
-def _notify_pushplus(title, content):
+def _build_pushplus(title, content):
     """PushPlus 微信推送。"""
     token = os.environ.get("Ocn__Tieba_Pushplus__Token", "").strip()
     if not token:
-        return
+        return None
     payload = {
-        "token": token,
-        "title": title,
-        "content": content,
-        "template": "txt",
+        "token": token, "title": title, "content": content, "template": "txt",
     }
-    result = _http_post_json("http://www.pushplus.plus/send", payload)
-    if result.get("code") == 200:
-        log("[通知] 📢 PushPlus 推送成功")
-    else:
-        log("[通知] 📢 PushPlus 推送失败: %s" % result)
+    return "http://www.pushplus.plus/send", payload, lambda r: r.get("code") == 200
 
 
-def _notify_bark(title, content):
+def _build_bark(title, content):
     """Bark iOS 推送。"""
     url = os.environ.get("Ocn__Tieba_Bark__Url", "").strip()
     if not url:
-        return
+        return None
     url = url.rstrip("/")
     payload = {"title": title, "body": content}
-    result = _http_post_json(url, payload)
-    # Bark 成功返回 {"code":200,...}；失败时 code 非 200
-    if result.get("code") == 200:
-        log("[通知] 📢 Bark 推送成功")
-    else:
-        log("[通知] 📢 Bark 推送失败: %s" % result)
+    return url, payload, lambda r: r.get("code") == 200
 
 
-def _notify_wxpusher(title, content):
+def _build_wxpusher(title, content):
     """WxPusher 微信推送。"""
     app_token = os.environ.get("Ocn__Tieba_Wxpusher__AppToken", "").strip()
     uid_raw = os.environ.get("Ocn__Tieba_Wxpusher__Uid", "").strip()
     if not app_token or not uid_raw:
-        return
-    # 多个 UID 用逗号/分号分隔
+        return None
     uids = [u.strip() for u in re.split(r"[,;，；]", uid_raw) if u.strip()]
     payload = {
         "appToken": app_token,
         "content": "%s\n\n%s" % (title, content),
-        "contentType": 1,   # 1=文本
+        "contentType": 1,
         "uids": uids,
     }
-    result = _http_post_json("https://wxpusher.zjiecode.com/api/send/message", payload)
-    if result.get("code") == 1000:
-        log("[通知] 📢 WxPusher 推送成功")
-    else:
-        log("[通知] 📢 WxPusher 推送失败: %s" % result)
+    return "https://wxpusher.zjiecode.com/api/send/message", payload, lambda r: r.get("code") == 1000
 
 
-def _notify_serverchan(title, content):
-    """Server酱（方糖）微信推送。sctp 开头走方糖专属通道。"""
+def _build_serverchan(title, content):
+    """Server酱（方糖）微信推送。"""
     sendkey = os.environ.get("Ocn__Tieba_Serverchan__Sendkey", "").strip()
     if not sendkey:
-        return
+        return None
     if sendkey.lower().startswith("sctp"):
-        # 方糖专属通道：sctp<uid>t<key> -> https://<uid>.push.ft07.com/send/<key>.send
         m = re.match(r"^sctp(\d+)t(.+)$", sendkey)
         if m:
             url = "https://%s.push.ft07.com/send/%s.send" % (m.group(1), m.group(2))
@@ -299,26 +275,33 @@ def _notify_serverchan(title, content):
     else:
         url = "https://sctapi.ftqq.com/" + sendkey + ".send"
     payload = {"title": title, "desp": content}
-    result = _http_post_json(url, payload)
-    if result.get("code") == 0:
-        log("[通知] 📢 Server酱 推送成功")
-    else:
-        log("[通知] 📢 Server酱 推送失败: %s" % result)
+    return url, payload, lambda r: r.get("code") == 0
+
+
+# 渠道注册表：(显示名, 构造函数)
+_CHANNELS = [
+    ("钉钉", _build_dingtalk),
+    ("企业微信", _build_wecom),
+    ("PushPlus", _build_pushplus),
+    ("Bark", _build_bark),
+    ("WxPusher", _build_wxpusher),
+    ("Server酱", _build_serverchan),
+]
 
 
 def push(title, content):
-    """多渠道推送调度器：配了哪个渠道就推哪个，互不影响、全部同时推送。"""
-    channels = [
-        ("钉钉", _notify_dingtalk),
-        ("企业微信", _notify_wecom),
-        ("PushPlus", _notify_pushplus),
-        ("Bark", _notify_bark),
-        ("WxPusher", _notify_wxpusher),
-        ("Server酱", _notify_serverchan),
-    ]
-    for name, fn in channels:
+    """多渠道推送：每个渠道函数返回 (url, payload, 成功判断)，统一发请求。"""
+    for name, builder in _CHANNELS:
         try:
-            fn(title, content)
+            result = builder(title, content)
+            if result is None:
+                continue
+            url, payload, check = result
+            resp = _http_post_json(url, payload)
+            if check(resp):
+                log("[通知] 📢 %s 推送成功" % name)
+            else:
+                log("[通知] 📢 %s 推送失败: %s" % (name, resp))
         except Exception as e:  # noqa: BLE001
             log("[通知] 📢 %s 推送异常: %s" % (name, e))
 
@@ -331,15 +314,12 @@ def extract_bduss(raw):
     raw = (raw or "").strip()
     if not raw:
         return ""
-    # 纯 BDUSS（常见为 base64 风格，不含 = 或 ;）
     if "=" not in raw and ";" not in raw and " " not in raw:
         return raw
-    # 完整 Cookie：逐段解析
     for seg in raw.split(";"):
         seg = seg.strip()
         if seg.lower().startswith("bduss="):
             return seg.split("=", 1)[1].strip()
-    # 也兼容 "BDUSS=xxx" 的单独形式
     if raw.lower().startswith("bduss="):
         return raw.split("=", 1)[1].strip()
     return ""
@@ -374,7 +354,6 @@ def get_nickname(session):
 def get_remark(name):
     """从面板环境变量备注读取昵称。失败返回空。"""
     try:
-        # 正确接口：GET /envs?keyword=<名字>&all=1，keyword 模糊匹配后再按 name 精确过滤
         query = urllib.parse.urlencode({"keyword": name, "all": "1"})
         data = panel_api("GET", "/envs?" + query)
         if not data:
@@ -394,9 +373,7 @@ def get_remark(name):
 class TiebaSigner:
     def __init__(self, bduss):
         self.bduss = bduss
-        self.session = requests.Session()
-        self.session.headers.update(HEADERS)
-        self.session.cookies.set("BDUSS", bduss)
+        self.session = make_session(bduss)
 
     def _get_tbs(self):
         r = self.session.get(TBS_URL, timeout=15).json()
@@ -440,8 +417,7 @@ class TiebaSigner:
     def _sign_growth(self):
         """成长值签到。"""
         try:
-            r = self.session.post(SIGN_GROWTH_URL, timeout=15).json()
-            return r
+            return self.session.post(SIGN_GROWTH_URL, timeout=15).json()
         except Exception:  # noqa: BLE001
             return None
 
@@ -452,13 +428,12 @@ class TiebaSigner:
                      "timestamp": str(int(time.time()))})
         data = encode_data(data)
         try:
-            r = self.session.post(SIGN_FORUMS_URL, data=data, timeout=15).json()
-            return r
+            return self.session.post(SIGN_FORUMS_URL, data=data, timeout=15).json()
         except Exception:  # noqa: BLE001
             return None
 
     def _sign_forum(self, tbs, forum):
-        """对单个贴吧签到，返回 error_code。"""
+        """对单个贴吧签到，返回响应 dict。"""
         data = dict(SIGN_DATA)
         data.update({
             "BDUSS": self.bduss,
@@ -468,16 +443,15 @@ class TiebaSigner:
             "timestamp": str(int(time.time())),
         })
         data = encode_data(data)
-        r = self.session.post(SIGN_FORUM_URL, data=data, timeout=15).json()
-        return r
+        return self.session.post(SIGN_FORUM_URL, data=data, timeout=15).json()
 
     def run(self, skip_set, delay, max_retry):
         """执行单个账号的完整签到，返回统计字典（含逐吧明细）。"""
         stats = {
             "success": 0, "already": 0, "failed": 0, "skipped": 0,
             "error": None,
-            "best_forum": None, "best_level": 0,        # 最高等级吧
-            "details": [],                              # 逐吧明细
+            "best_forum": None, "best_level": 0,
+            "details": [],
         }
 
         tbs = self._get_tbs()
@@ -496,7 +470,7 @@ class TiebaSigner:
 
         total = len(forums)
 
-        # 先确定最高等级吧（按等级从高到低排序）
+        # 先确定最高等级吧
         def _level(f):
             try:
                 return int(f.get("level_id") or 0)
@@ -511,13 +485,11 @@ class TiebaSigner:
         for idx, forum in enumerate(forums, 1):
             name = forum.get("name", "")
             level = _level(forum)
-            # 屏蔽名单
             if name in skip_set:
                 stats["skipped"] += 1
                 stats["details"].append((idx, name, level, "skip", ""))
                 log("  ⏭️  [%d/%d] %s —— 已屏蔽跳过" % (idx, total, name))
                 continue
-            # 固定延时
             if idx > 1:
                 time.sleep(delay)
 
@@ -564,7 +536,7 @@ class TiebaSigner:
 
 
 # ---------------------------------------------------------------------------
-# 主流程
+# 账号扫描
 # ---------------------------------------------------------------------------
 def scan_accounts():
     """自动扫描 Ocn__Tieba_Cookie__0 / __1 ... 直到不存在，返回 [(变量名, 原始值)]。"""
@@ -584,20 +556,14 @@ def scan_accounts():
 # 报告构造
 # ---------------------------------------------------------------------------
 _SEP = "━" * 22
-_IND = "   "  # 三个半角空格缩进
+_IND = "   "
 
 _STATUS_ICON = {
-    "success": "✅",
-    "already": "📌",
-    "skip": "⏭️",
-    "failed": "❌",
+    "success": "✅", "already": "📌", "skip": "⏭️", "failed": "❌",
 }
-
 _STATUS_TEXT = {
-    "success": "签到成功",
-    "already": "今日已签",
-    "skip": "已屏蔽跳过",
-    "failed": "失败",
+    "success": "签到成功", "already": "今日已签",
+    "skip": "已屏蔽跳过", "failed": "失败",
 }
 
 
@@ -620,9 +586,6 @@ def build_report(total_summary):
     else:
         title = "✅ 贴吧签到完成 · %d/%d 账号正常" % (normal, normal + abnormal)
 
-    # 标题只进标题栏（push 时单独传），正文不再重复
-
-    # 全局合计
     g_follow = g_success = g_already = g_failed = g_skip = 0
 
     for name, nick, stats in total_summary:
@@ -646,7 +609,6 @@ def build_report(total_summary):
         g_failed += failed
         g_skip += skipped
 
-        # 账号档案
         lines.append("👤 %s （%s）" % (nick or "账号", name))
         stat_parts = [
             "🔔关注 %d" % follow,
@@ -657,13 +619,11 @@ def build_report(total_summary):
         ]
         lines.append(_IND + " ｜ ".join(stat_parts))
 
-        # 成就行（仅最高等级一项）
         best_forum = stats.get("best_forum") or "—"
         best_level = stats.get("best_level") or 0
         lines.append(_IND + "🎖️ 最高等级 %s Lv%d" % (best_forum, best_level))
         lines.append("")
 
-        # 逐吧明细（按等级从高到低排序，重新连续编号）
         details = sorted(stats.get("details", []), key=lambda d: -d[2])
         for new_idx, (idx, fname, level, code, note) in enumerate(details, 1):
             icon = _STATUS_ICON.get(code, "•")
@@ -675,14 +635,10 @@ def build_report(total_summary):
 
         lines.append("")
 
-    # 汇总
     lines.append(_SEP)
     total_parts = [
-        "关注 %d" % g_follow,
-        "新签 %d" % g_success,
-        "已签 %d" % g_already,
-        "跳过 %d" % g_skip,
-        "失败 %d" % g_failed,
+        "关注 %d" % g_follow, "新签 %d" % g_success,
+        "已签 %d" % g_already, "跳过 %d" % g_skip, "失败 %d" % g_failed,
     ]
     if abnormal:
         total_parts.append("异常 %d" % abnormal)
@@ -694,6 +650,57 @@ def build_report(total_summary):
     lines.append("🕐 " + time.strftime("%Y-%m-%d %H:%M:%S"))
 
     return "\n".join(lines), title
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+def process_account(name, raw, skip_set, delay, max_retry):
+    """处理单个账号：提取 BDUSS、Cookie 转换、签到、昵称获取。
+    返回 (变量名, 昵称, stats)。
+    """
+    log("-" * 56)
+    log("🔑 处理账号变量：%s" % name)
+
+    bduss = extract_bduss(raw)
+    if not bduss:
+        log("  ❌ 无法从值中提取 BDUSS，跳过")
+        return name, None, {"error": "无法提取 BDUSS"}
+
+    session = make_session(bduss)
+    nickname = ""
+
+    # 完整 Cookie → 自动转 BDUSS + 回写 + 备注昵称
+    if bduss != raw:
+        log("  🔄 检测到完整 Cookie，自动转换为 BDUSS ...")
+        nickname = get_nickname(session)
+        ok = upsert_env(name, bduss, remarks=nickname if nickname else None)
+        if ok:
+            log("  💾 已回写环境变量：值覆盖为 BDUSS，备注昵称「%s」" % (nickname or "未知"))
+        else:
+            log("  ⚠️  回写环境变量失败（DAIDAI_API_BASE/TOKEN 未注入？），本次仍用内存中的 BDUSS 继续签到")
+
+    # 签到
+    signer = TiebaSigner(bduss)
+    try:
+        stats = signer.run(skip_set, delay, max_retry)
+    except RuntimeError as e:
+        log("  ❌ %s" % e)
+        return name, None, {"error": str(e)}
+    except Exception as e:  # noqa: BLE001
+        log("  ❌ 账号处理异常：%s" % e)
+        return name, None, {"error": str(e)}
+
+    # 昵称三级获取：备注 → Cookie 转换时已拿到的昵称 → 接口兜底 → 变量尾号
+    if not nickname:
+        nickname = get_remark(name)
+    if not nickname:
+        nickname = get_nickname(session)
+    if not nickname:
+        suffix = name.rsplit("__", 1)[-1]
+        nickname = "账号%d" % int(suffix) if suffix.isdigit() else name
+
+    return name, nickname, stats
 
 
 def main():
@@ -721,59 +728,9 @@ def main():
     log("👥 检测到 %d 个账号，开始串行处理\n" % len(accounts))
 
     total_summary = []
-
     for name, raw in accounts:
-        log("-" * 56)
-        log("🔑 处理账号变量：%s" % name)
+        total_summary.append(process_account(name, raw, skip_set, delay, max_retry))
 
-        bduss = extract_bduss(raw)
-        if not bduss:
-            log("  ❌ 无法从值中提取 BDUSS，跳过")
-            total_summary.append((name, None, {"error": "无法提取 BDUSS"}))
-            continue
-
-        # 若原始值是完整 Cookie（非纯 BDUSS），执行自动转换 + 回写 + 备注昵称
-        if bduss != raw:
-            log("  🔄 检测到完整 Cookie，自动转换为 BDUSS ...")
-            s = requests.Session()
-            s.headers.update(HEADERS)
-            s.cookies.set("BDUSS", bduss)
-            nickname = get_nickname(s)
-            ok = upsert_env(name, bduss, remarks=nickname if nickname else None)
-            if ok:
-                log("  💾 已回写环境变量：值覆盖为 BDUSS，备注昵称「%s」" % (nickname or "未知"))
-            else:
-                log("  ⚠️  回写环境变量失败（DAIDAI_API_BASE/TOKEN 未注入？），本次仍用内存中的 BDUSS 继续签到")
-
-        signer = TiebaSigner(bduss)
-        try:
-            stats = signer.run(skip_set, delay, max_retry)
-        except RuntimeError as e:
-            log("  ❌ %s" % e)
-            total_summary.append((name, None, {"error": str(e)}))
-            continue
-        except Exception as e:  # noqa: BLE001
-            log("  ❌ 账号处理异常：%s" % e)
-            total_summary.append((name, None, {"error": str(e)}))
-            continue
-
-        # 确定用户名：优先读环境变量备注（持久化昵称），其次调接口兜底，再退化为账号尾号
-        nickname = get_remark(name)
-        if not nickname:
-            s = requests.Session()
-            s.headers.update(HEADERS)
-            s.cookies.set("BDUSS", bduss)
-            nickname = get_nickname(s) or ""
-        if not nickname:
-            # 尾号：Ocn__Tieba_Cookie__0 -> 账号0，序号与变量名一致（不 +1）
-            suffix = name.rsplit("__", 1)[-1]
-            if suffix.isdigit():
-                nickname = "账号%d" % int(suffix)
-            else:
-                nickname = name
-        total_summary.append((name, nickname, stats))
-
-    # 构造报告
     report, title = build_report(total_summary)
     log("\n" + report)
     push(title, report)
